@@ -15,12 +15,18 @@ from app.core.permissions import Role
 from app.db.session import get_session
 from app.modules.auth.authorization import CurrentProfile, require_role
 from app.modules.payments import service
-from app.modules.payments.schemas import PaymentCreate, PaymentResponse
+from app.modules.payments.schemas import (
+    PaymentCreate,
+    PaymentResponse,
+    PaymentVoidRequest,
+)
 from app.modules.payments.service import (
     CreditPlanNotActiveError,
     CreditPlanNotFoundError,
+    PaymentAlreadyVoidedError,
     PaymentExceedsBalanceError,
     PaymentNotFoundError,
+    PaymentVoidNotAllowedError,
     SaleCancelledError,
     StoreNotFoundError,
 )
@@ -41,7 +47,8 @@ router = APIRouter(prefix="/api/v1/payments", tags=["payments"])
 # Solo administradores y operadores pueden crear o consultar pagos.
 require_any_role = require_role(Role.ADMIN, Role.OPERATOR)
 
-
+# Solo administradores pueden anular pagos.
+require_admin_role = require_role(Role.ADMIN)
 # ============================================================
 # BLOQUE 4 - CREAR PAGO
 # ============================================================
@@ -124,6 +131,57 @@ async def get_payment(
             detail="Pago no encontrado",
         ) from None
     except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Servicio no disponible",
+        ) from None
+
+# ============================================================
+# BLOQUE 6 - ANULAR PAGO
+# ============================================================
+# Anula un pago y revierte transaccionalmente sus imputaciones,
+# cuotas, crédito y venta. Solo administradores pueden anular.
+@router.post(
+    "/{payment_id}/void",
+    response_model=PaymentResponse,
+)
+async def void_payment(
+    payment_id: UUID,
+    data: PaymentVoidRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    profile: Annotated[CurrentProfile, Depends(require_admin_role)],
+) -> PaymentResponse:
+    try:
+        return await service.void_payment(
+            session,
+            payment_id,
+            data.void_reason,
+            profile.user_id,
+        )
+    except PaymentNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pago no encontrado",
+        ) from None
+    except PaymentAlreadyVoidedError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="El pago ya esta anulado",
+        ) from None
+    except PaymentVoidNotAllowedError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se puede anular el pago en el estado actual del credito o venta",
+        ) from None
+    except SQLAlchemyError as exc:
+        logger.error(
+            "Fallo al anular pago: %s",
+            type(exc).__name__,
+        )
+        logger.debug(
+            "Detalle tecnico del fallo al anular pago: %s",
+            exc,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Servicio no disponible",

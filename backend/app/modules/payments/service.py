@@ -52,6 +52,12 @@ class PaymentIdempotencyConflictError(Exception):
 class PaymentNotFoundError(Exception):
     pass
 
+class PaymentAlreadyVoidedError(Exception):
+    pass
+
+
+class PaymentVoidNotAllowedError(Exception):
+    pass
 
 # ============================================================
 # BLOQUE 3 - CONSULTAS PARAMETRIZADAS
@@ -198,6 +204,99 @@ _UPDATE_PAID_CREDIT_PLAN_QUERY = text(
     "SET status = 'paid' "
     "WHERE id = :credit_plan_id"
 )
+
+# Consulta un pago bloqueándolo para anulación segura.
+# El bloqueo evita que dos solicitudes simultáneas anulen el
+# mismo pago o modifiquen sus cuotas al mismo tiempo.
+_SELECT_PAYMENT_FOR_VOID_QUERY = text(
+    "SELECT "
+    "p.id, "
+    "p.store_id, "
+    "p.sale_id, "
+    "p.customer_id, "
+    "p.amount, "
+    "p.status "
+    "FROM public.payments p "
+    "WHERE p.id = :payment_id "
+    "FOR UPDATE"
+)
+
+# Consulta el crédito y la venta asociados al pago, bloqueando
+# la venta para evitar cambios concurrentes durante la anulación.
+_SELECT_CREDIT_PLAN_FOR_VOID_QUERY = text(
+    "SELECT "
+    "cp.id AS credit_plan_id, "
+    "cp.status AS credit_status, "
+    "sa.sale_status "
+    "FROM public.credit_plans cp "
+    "JOIN public.sales sa ON sa.id = cp.sale_id "
+    "WHERE cp.sale_id = :sale_id "
+    "AND cp.store_id = :store_id "
+    "FOR UPDATE OF sa"
+)
+
+# Consulta las imputaciones del pago que se va a anular.
+# Cada imputación indica cuánto se abonó a una cuota específica.
+_SELECT_PAYMENT_ALLOCATIONS_FOR_VOID_QUERY = text(
+    "SELECT "
+    "pa.id, "
+    "pa.installment_id, "
+    "pa.amount "
+    "FROM public.payment_allocations pa "
+    "WHERE pa.payment_id = :payment_id "
+    "ORDER BY pa.created_at, pa.id"
+)
+
+# Consulta una cuota bloqueándola antes de revertir su abono.
+# El bloqueo evita que otro pago modifique la misma cuota al
+# mismo tiempo.
+_SELECT_INSTALLMENT_FOR_VOID_QUERY = text(
+    "SELECT "
+    "id, "
+    "total_amount, "
+    "paid_amount, "
+    "status "
+    "FROM public.installments "
+    "WHERE id = :installment_id "
+    "FOR UPDATE"
+)
+
+# Revierte el abono de una cuota y la deja pendiente.
+# La condición `paid_amount = :previous_paid_amount` protege
+# contra modificaciones concurrentes no bloqueadas.
+_REVERT_INSTALLMENT_PAYMENT_QUERY = text(
+    "UPDATE public.installments "
+    "SET paid_amount = :paid_amount, "
+    "status = 'pending', "
+    "paid_at = NULL "
+    "WHERE id = :installment_id "
+    "AND paid_amount = :previous_paid_amount"
+)
+
+# Marca el pago como anulado con trazabilidad completa.
+_VOID_PAYMENT_QUERY = text(
+    "UPDATE public.payments "
+    "SET status = 'voided', "
+    "voided_at = now(), "
+    "voided_by = :voided_by, "
+    "void_reason = :void_reason "
+    "WHERE id = :payment_id"
+)
+
+# Reactiva un crédito que quedó pagado tras anular un pago.
+_REACTIVATE_PAID_CREDIT_PLAN_QUERY = text(
+    "UPDATE public.credit_plans "
+    "SET status = 'active' "
+    "WHERE id = :credit_plan_id"
+)
+
+# Actualiza el estado de pago de la venta tras la anulación.
+_UPDATE_SALE_PAYMENT_STATUS_FOR_VOID_QUERY = text(
+    "UPDATE public.sales "
+    "SET payment_status = :payment_status "
+    "WHERE id = :sale_id"
+)
+
 
 
 # ============================================================
@@ -469,3 +568,144 @@ async def get_payment(
         payment_row,
         allocation_rows,
     )
+
+
+# ============================================================
+# BLOQUE 7 - ANULACION TRANSACCIONAL DE PAGO
+# ============================================================
+async def void_payment(
+    session: AsyncSession,
+    payment_id: UUID,
+    void_reason: str,
+    current_user_id: UUID,
+) -> PaymentResponse:
+    # 7.1) Bloquear y validar el pago.
+    payment_result = await session.execute(
+        _SELECT_PAYMENT_FOR_VOID_QUERY,
+        {"payment_id": payment_id},
+    )
+    payment_row = payment_result.mappings().first()
+
+
+    if payment_row is None:
+        raise PaymentNotFoundError()
+
+
+    if payment_row["status"] == "voided":
+        raise PaymentAlreadyVoidedError()
+
+
+    # 7.2) Bloquear y validar el crédito y la venta asociados.
+    credit_result = await session.execute(
+        _SELECT_CREDIT_PLAN_FOR_VOID_QUERY,
+        {
+            "sale_id": payment_row["sale_id"],
+            "store_id": payment_row["store_id"],
+        },
+    )
+    credit_row = credit_result.mappings().first()
+
+
+    if credit_row is None:
+        raise PaymentVoidNotAllowedError()
+
+
+    if credit_row["credit_status"] == "cancelled":
+        raise PaymentVoidNotAllowedError()
+
+
+    if credit_row["sale_status"] == "cancelled":
+        raise PaymentVoidNotAllowedError()
+
+
+    # 7.3) Consultar las imputaciones del pago.
+    allocations_result = await session.execute(
+        _SELECT_PAYMENT_ALLOCATIONS_FOR_VOID_QUERY,
+        {"payment_id": payment_id},
+    )
+    allocations = allocations_result.mappings().all()
+
+
+    # 7.4) Revertir el abono de cada cuota afectada.
+    has_partial_payment = False
+
+
+    for allocation in allocations:
+        installment_result = await session.execute(
+            _SELECT_INSTALLMENT_FOR_VOID_QUERY,
+            {"installment_id": allocation["installment_id"]},
+        )
+        installment_row = installment_result.mappings().first()
+
+
+        if installment_row is None:
+            raise SQLAlchemyError(
+                "No se pudo encontrar la cuota asociada a la imputacion"
+            )
+
+
+        previous_paid_amount = installment_row["paid_amount"]
+        new_paid_amount = previous_paid_amount - allocation["amount"]
+
+
+        if new_paid_amount < 0:
+            raise SQLAlchemyError(
+                "El abono de la cuota no puede quedar negativo"
+            )
+
+
+        await session.execute(
+            _REVERT_INSTALLMENT_PAYMENT_QUERY,
+            {
+                "installment_id": allocation["installment_id"],
+                "paid_amount": new_paid_amount,
+                "previous_paid_amount": previous_paid_amount,
+            },
+        )
+
+
+        if new_paid_amount > 0:
+            has_partial_payment = True
+
+
+    # 7.5) Marcar el pago como anulado con trazabilidad.
+    await session.execute(
+        _VOID_PAYMENT_QUERY,
+        {
+            "payment_id": payment_id,
+            "voided_by": current_user_id,
+            "void_reason": void_reason,
+        },
+    )
+
+
+    # 7.6) Reactivar el crédito si quedó pagado.
+    if credit_row["credit_status"] == "paid":
+        await session.execute(
+            _REACTIVATE_PAID_CREDIT_PLAN_QUERY,
+            {"credit_plan_id": credit_row["credit_plan_id"]},
+        )
+
+
+    # 7.7) Actualizar el estado de pago de la venta.
+    # Si queda alguna cuota con abono, la venta queda parcial.
+    # Si no queda ninguno, la venta vuelve a pendiente.
+    sale_payment_status = "partial" if has_partial_payment else "pending"
+
+
+    await session.execute(
+        _UPDATE_SALE_PAYMENT_STATUS_FOR_VOID_QUERY,
+        {
+            "sale_id": payment_row["sale_id"],
+            "payment_status": sale_payment_status,
+        },
+    )
+
+
+    # 7.8) Confirmar la transacción completa.
+    # Si cualquier paso anterior falla, PostgreSQL revierte todo.
+    await session.commit()
+
+
+    # 7.9) Consultar el pago anulado con sus imputaciones.
+    return await get_payment(session, payment_id)

@@ -87,3 +87,20 @@ class PaymentResponse(BaseModel):
 
     # Imputaciones generadas automáticamente por el servicio.
     allocations: list[PaymentAllocationResponse]
+
+
+
+# ============================================================
+# BLOQUE 5 - ESQUEMA DE ANULACION DE PAGO
+# ============================================================
+# Define los datos que el frontend debe enviar para anular un
+# pago. La razón es obligatoria para dejar trazabilidad de la
+# corrección operativa. `extra="forbid"` rechaza campos no
+# definidos y evita que el cliente envíe datos no contemplados.
+class PaymentVoidRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+    # Motivo de la anulación. Es obligatorio para auditar la
+    # corrección y cumplir la restricción de base de datos.
+    void_reason: str = Field(min_length=3, max_length=500)
