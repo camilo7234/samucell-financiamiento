@@ -17,6 +17,7 @@ from app.db.session import get_engine, get_session, get_sessionmaker
 from app.modules.auth.router import router as auth_router
 from app.modules.credits.router import router as credits_router
 from app.modules.customers.router import router as customers_router
+from app.modules.inventory.products.router import router as products_router
 from app.modules.payments.router import router as payments_router
 
 # ============================================================
@@ -62,6 +63,7 @@ app.include_router(auth_router)
 app.include_router(customers_router)
 app.include_router(credits_router)
 app.include_router(payments_router)
+app.include_router(products_router)
 
 
 # ============================================================
