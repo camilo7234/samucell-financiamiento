@@ -17,6 +17,7 @@ from app.db.session import get_engine, get_session, get_sessionmaker
 from app.modules.auth.router import router as auth_router
 from app.modules.credits.router import router as credits_router
 from app.modules.customers.router import router as customers_router
+from app.modules.inventory.items.router import router as inventory_items_router
 from app.modules.inventory.products.router import router as products_router
 from app.modules.inventory.suppliers.router import router as suppliers_router
 from app.modules.payments.router import router as payments_router
@@ -32,10 +33,12 @@ logger = logging.getLogger(__name__)
 
 
 
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     get_settings()
     engine = get_engine()
+
 
 
 
@@ -52,11 +55,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 
+
 app = FastAPI(
     title="Samucell Financiamiento API",
     version="0.1.0",
     lifespan=lifespan,
 )
+
 
 
 
@@ -70,6 +75,8 @@ app.include_router(credits_router)
 app.include_router(payments_router)
 app.include_router(products_router)
 app.include_router(suppliers_router)
+app.include_router(inventory_items_router)
+
 
 
 
@@ -80,6 +87,7 @@ app.include_router(suppliers_router)
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
 
 
 
@@ -102,6 +110,7 @@ async def health_db(
             status_code=503,
             detail="Base de datos no disponible",
         ) from None
+
 
 
 
